@@ -842,15 +842,16 @@ int main()
                 response.questions = query.questions;
                 for (const auto& question : query.questions)
                 {
-                    if (question.qtype == dns::question::QueryType::A && question.name == "codecrafters.io")
+                    if (question.qtype == dns::question::QueryType::A)
                     {
-                        dns::record::DnsRecord answer;
-                        answer.value = dns::record::DnsRecordA{
+                        dns::record::DnsRecord rec;
+                        rec.value = dns::record::DnsRecordA 
+                        {
                             .domain = question.name,
-                            .addr = {93, 184, 216, 34},
+                            .addr = {8, 8, 8, 8},
                             .ttl = 3600
                         };
-                        response.answers.push_back(answer);
+                        response.answers.push_back(rec);
                     }
                 }
 
