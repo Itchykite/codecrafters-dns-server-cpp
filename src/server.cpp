@@ -229,6 +229,17 @@ namespace dns
             }
             write_u8(0);
         }
+
+        void set(size_t pos, uint8_t val)
+        {
+            buffer[pos] = val;
+        }
+
+        void set_u16(size_t pos, uint16_t val)
+        {
+            set(pos, (val >> 8) & 0xFF);
+            set(pos + 1, val & 0xFF);
+        }
     };
 
     namespace header 
@@ -360,8 +371,12 @@ namespace dns
         // DNS Query Types
         enum class QueryType
         {
+            UNKNOWN = 0xFF,
             A = 1, 
-            UNKNOWN = 0xFF
+            NS = 2,
+            CNAME = 5,
+            MX = 15,
+            AAAA = 28
         };
 
         // Convert QueryType enum to numeric code
@@ -370,6 +385,10 @@ namespace dns
             switch (qt)
             {
                 case QueryType::A: return 1;
+                case QueryType::NS: return 2;
+                case QueryType::CNAME: return 5;
+                case QueryType::MX: return 15;
+                case QueryType::AAAA: return 28;
                 default: return 0xFF;
             }
         }
@@ -380,6 +399,10 @@ namespace dns
             switch (num)
             {
                 case 1: return QueryType::A;
+                case 2: return QueryType::NS;
+                case 5: return QueryType::CNAME;
+                case 15: return QueryType::MX;
+                case 28: return QueryType::AAAA;
                 default: return QueryType::UNKNOWN;
             }
         }
@@ -430,8 +453,37 @@ namespace dns
             std::array<uint8_t, 4> addr;
             uint32_t ttl;
         };
+
+        struct DnsRecordNS
+        {
+            std::string domain;
+            std::string host;
+            uint32_t ttl;
+        };
+
+        struct DnsRecordCNAME
+        {
+            std::string domain;
+            std::string host;
+            uint32_t ttl;
+        };
+
+        struct DnsRecordMX
+        {
+            std::string domain;
+            uint16_t priority;
+            std::string host;
+            uint32_t ttl;
+        };
+
+        struct DnsRecordAAAA
+        {
+            std::string domain;
+            std::array<uint8_t, 16> addr;
+            uint32_t ttl;
+        };
             
-        using DnsRecordVariant = std::variant<DnsRecordUnknown, DnsRecordA>;
+        using DnsRecordVariant = std::variant<DnsRecordUnknown, DnsRecordA, DnsRecordNS, DnsRecordCNAME, DnsRecordMX, DnsRecordAAAA>;
 
         struct DnsRecord
         {
@@ -440,66 +492,87 @@ namespace dns
             static std::optional<DnsRecord> read(BytePacketBuffer& buffer)
             {
                 std::string domain;
-                buffer.read_qname(domain); 
+                buffer.read_qname(domain);
 
-                auto qtype_num_out = buffer.read_u16();
-                if (!qtype_num_out) 
+                auto qtype_num_opt = buffer.read_u16();
+                auto class_opt = buffer.read_u16(); 
+                auto ttl_opt = buffer.read_u32();
+                auto data_len_opt = buffer.read_u16();
+
+                if (!qtype_num_opt || !class_opt || !ttl_opt || !data_len_opt) 
                 {
-                    throw std::runtime_error("End of buffer");
+                    throw std::runtime_error("Failed to read record header");
                 }
-                uint16_t qtype_num = *qtype_num_out;
 
-                auto qtype_out = buffer.read_u16();
-                if (!qtype_out) 
+                uint16_t qtype_num = *qtype_num_opt;
+                uint32_t ttl = *ttl_opt;
+                uint16_t data_len = *data_len_opt;
+
+                question::QueryType qtype = question::from_num(qtype_num);
+
+                switch (qtype)
                 {
-                    throw std::runtime_error("End of buffer");
-                }
-                uint16_t qtype = *qtype_out;
-
-                (void)buffer.read_u16();
-
-                auto ttl_out = buffer.read_u32();
-                if (!ttl_out) 
-                {
-                    throw std::runtime_error("End of buffer");
-                }
-                uint32_t ttl = *ttl_out;
-
-                auto data_len_out = buffer.read_u16();
-                if (!data_len_out) 
-                {
-                    throw std::runtime_error("End of buffer");
-                }
-                uint16_t data_len = *data_len_out;
-
-                if (qtype == question::to_num(question::QueryType::A))
-                {
-                    auto raw_addr_opt = buffer.read_u32();
-                    if (!raw_addr_opt) 
+                    case question::QueryType::A:
                     {
-                        throw std::runtime_error("End of buffer");
+                        auto raw_addr_opt = buffer.read_u32();
+                        if (!raw_addr_opt) throw std::runtime_error("End of buffer for A record");
+                        uint32_t raw_addr = *raw_addr_opt;
+                        std::array<uint8_t, 4> addr = 
+                        {
+                            static_cast<uint8_t>((raw_addr >> 24) & 0xFF),
+                            static_cast<uint8_t>((raw_addr >> 16) & 0xFF),
+                            static_cast<uint8_t>((raw_addr >> 8) & 0xFF),
+                            static_cast<uint8_t>(raw_addr & 0xFF)
+                        };
+                        DnsRecord rec;
+                        rec.value = DnsRecordA{domain, addr, ttl};
+                        return rec;
                     }
-                    uint32_t raw_addr = *raw_addr_opt;
-
-                    std::array<uint8_t, 4> addr = 
+                    case question::QueryType::AAAA:
                     {
-                        static_cast<uint8_t>((raw_addr >> 24) & 0xFF),
-                        static_cast<uint8_t>((raw_addr >> 16) & 0xFF),
-                        static_cast<uint8_t>((raw_addr >> 8) & 0xFF),
-                        static_cast<uint8_t>(raw_addr & 0xFF)
-                    };
-
-                    DnsRecord rec;
-                    rec.value = DnsRecordA{domain, addr, ttl};
-                    return rec;
-                }
-                else 
-                {
-                    buffer.step(data_len);
-                    
-                    DnsRecord rec;
-                    rec.value = DnsRecordUnknown{domain, qtype, data_len, ttl};
-                    return rec;
+                        std::array<uint8_t, 16> addr;
+                        if (!buffer.get_range(buffer.pos(), 16, addr.data())) 
+                        {
+                            throw std::runtime_error("End of buffer for AAAA record");
+                        }
+                        buffer.step(16);
+                        DnsRecord rec;
+                        rec.value = DnsRecordAAAA{domain, addr, ttl};
+                        return rec;
+                    }
+                    case question::QueryType::NS:
+                    {
+                        std::string host;
+                        buffer.read_qname(host);
+                        DnsRecord rec;
+                        rec.value = DnsRecordNS{domain, host, ttl};
+                        return rec;
+                    }
+                    case question::QueryType::CNAME:
+                    {
+                        std::string host;
+                        buffer.read_qname(host);
+                        DnsRecord rec;
+                        rec.value = DnsRecordCNAME{domain, host, ttl};
+                        return rec;
+                    }
+                    case question::QueryType::MX:
+                    {
+                        auto priority_opt = buffer.read_u16();
+                        if (!priority_opt) throw std::runtime_error("End of buffer for MX record");
+                        std::string host;
+                        buffer.read_qname(host);
+                        DnsRecord rec;
+                        rec.value = DnsRecordMX{domain, *priority_opt, host, ttl};
+                        return rec;
+                    }
+                    default:
+                    {
+                        buffer.step(data_len);
+                        DnsRecord rec;
+                        rec.value = DnsRecordUnknown{domain, qtype_num, data_len, ttl};
+                        return rec;
+                    }
                 }
             }
 
@@ -523,6 +596,65 @@ namespace dns
                                             static_cast<uint32_t>(rec.addr[3]);
                         buffer.write_u32(raw_addr);
                     } 
+                    else if constexpr (std::is_same_v<decltype(rec), const DnsRecordNS&>)
+                    {
+                        buffer.write_u16(question::to_num(question::QueryType::NS));
+                        buffer.write_u16(1);
+                        buffer.write_u32(rec.ttl);
+
+                        size_t len_pos = buffer.pos();
+                        buffer.write_u16(0);
+
+                        buffer.write_qname(rec.host);
+
+                        size_t size = buffer.pos() - (len_pos + 2);
+                        buffer.set_u16(len_pos, static_cast<uint16_t>(size));
+                    }
+                    else if constexpr (std::is_same_v<decltype(rec), const DnsRecordCNAME&>)
+                    {
+                        buffer.write_u16(question::to_num(question::QueryType::CNAME));
+                        buffer.write_u16(1);
+                        buffer.write_u32(rec.ttl);
+
+                        size_t len_pos = buffer.pos();
+                        buffer.write_u16(0);
+
+                        buffer.write_qname(rec.host);
+
+                        size_t size = buffer.pos() - (len_pos + 2);
+                        buffer.set_u16(len_pos, static_cast<uint16_t>(size));
+                    }
+                    else if constexpr (std::is_same_v<decltype(rec), const DnsRecordMX&>)
+                    {
+                        buffer.write_u16(question::to_num(question::QueryType::MX));
+                        buffer.write_u16(1);
+                        buffer.write_u32(rec.ttl);
+
+                        size_t len_pos = buffer.pos();
+                        buffer.write_u16(0);
+
+                        buffer.write_u16(rec.priority);
+                        buffer.write_qname(rec.host);
+
+                        size_t size = buffer.pos() - (len_pos + 2);
+                        buffer.set_u16(len_pos, static_cast<uint16_t>(size));
+                    }
+                    else if constexpr (std::is_same_v<decltype(rec), const DnsRecordAAAA&>)
+                    {
+                        buffer.write_u16(question::to_num(question::QueryType::AAAA));
+                        buffer.write_u16(1);
+                        buffer.write_u32(rec.ttl);
+                        buffer.write_u16(16);
+                        
+                        for (size_t i = 0; i < 4; i++) 
+                        {
+                            uint32_t part = (static_cast<uint32_t>(rec.addr[i * 4]) << 24) |
+                                            (static_cast<uint32_t>(rec.addr[i * 4 + 1]) << 16) |
+                                            (static_cast<uint32_t>(rec.addr[i * 4 + 2]) << 8) |
+                                            static_cast<uint32_t>(rec.addr[i * 4 + 3]);
+                            buffer.write_u32(part);
+                        }
+                    }
                     else if constexpr (std::is_same_v<decltype(rec), const DnsRecordUnknown&>) 
                     {
                         buffer.write_u16(rec.qtype);
@@ -700,28 +832,40 @@ int main()
             dns::packet::DnsPacket response;
             response.header = query.header;
             response.header.response = true;
-            response.header.answers = 0;
-            response.header.authoritative_entries = 0;
-            response.header.resource_entries = 0;
-            response.questions = query.questions;
-            response.header.questions = query.header.questions;
 
-            for (const auto& question : query.questions)
+            if (query.header.opcode != 0)
             {
-                if (question.qtype == dns::question::QueryType::A && question.name == "codecrafters.io")
+                response.header.rescode = dns::header::ResultCode::NOTIMP;
+            }
+            else 
+            {
+                response.questions = query.questions;
+                for (const auto& question : query.questions)
                 {
-                    dns::record::DnsRecord answer;
-                    answer.value = dns::record::DnsRecordA{
-                        .domain = question.name,
-                        .addr = {93, 184, 216, 34},
-                        .ttl = 3600
-                    };
-                    response.answers.push_back(answer);
-                    response.header.answers = static_cast<uint16_t>(response.answers.size());
+                    if (question.qtype == dns::question::QueryType::A && question.name == "codecrafters.io")
+                    {
+                        dns::record::DnsRecord answer;
+                        answer.value = dns::record::DnsRecordA{
+                            .domain = question.name,
+                            .addr = {93, 184, 216, 34},
+                            .ttl = 3600
+                        };
+                        response.answers.push_back(answer);
+                    }
+                }
+
+                if (response.answers.empty())
+                {
+                    response.header.rescode = dns::header::ResultCode::NXDOMAIN;
+                }
+                else 
+                {
+                    response.header.rescode = dns::header::ResultCode::NOERROR;
                 }
             }
 
-            response.header.rescode = response.answers.empty() ? dns::header::ResultCode::NXDOMAIN : dns::header::ResultCode::NOERROR;
+            response.header.answers = static_cast<uint16_t>(response.answers.size());
+            response.header.questions = static_cast<uint16_t>(response.questions.size());
 
             dns::BytePacketBuffer outBuffer;
             response.write(outBuffer);
