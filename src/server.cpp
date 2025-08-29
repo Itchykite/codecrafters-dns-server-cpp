@@ -104,7 +104,6 @@ namespace dns
             const int max_jumps = 5;
             int jumps = 0;
 
-            char dalimeter;    
             while (true)
             {
                 if (jumps > max_jumps)
@@ -142,28 +141,26 @@ namespace dns
                 }
                 else 
                 {
-                    pos += 1; 
 
                     if (len == 0) 
                     {
+                        pos += 1;
                         break;
                     }
+                
+                    pos += 1; 
 
                     if (!out.empty()) 
                     {
-                        out.push_back(dalimeter);
+                        out.push_back('.');
                     }
 
-                    std::vector<uint8_t> str_buffer = {};
-                    std::string tmp(str_buffer.begin(), str_buffer.end());
-
-                    for (char& c : tmp)
+                    std::vector<uint8_t> str_buffer(len);
+                    if (!get_range(pos, len, str_buffer.data())) 
                     {
-                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        throw std::runtime_error("End of buffer");
                     }
-                    out += tmp;
-
-                    dalimeter = '.';
+                    out.append(reinterpret_cast<char*>(str_buffer.data()), len);
 
                     pos += static_cast<size_t>(len);
                 }
@@ -518,25 +515,26 @@ namespace dns
                 for (const auto& q : questions)
                 {
                     size_t start = 0;
-                    while (start < q.name.size())
+                    while (start < q.name.length()) 
                     {
-                        size_t next_dot = q.name.find('.', start);
-                        if (next_dot == std::string::npos)
+                        size_t end = q.name.find('.', start);
+                        if (end == std::string::npos) 
                         {
-                            next_dot = q.name.size();
+                            end = q.name.length();
                         }
-                        uint8_t len = next_dot - start;
-                        buffer.buffer[buffer.position++] = len;
-                        
-                        for (size_t i = start; i < next_dot; i++)
+                        size_t len = end - start;
+                        if (len > 0) 
                         {
-                            buffer.buffer[buffer.position++] = q.name[i];
+                            buffer.buffer[buffer.position++] = len;
+                            for (size_t i = 0; i < len; ++i) 
+                            {
+                                buffer.buffer[buffer.position++] = q.name[start + i];
+                            }
                         }
-                        start = next_dot + 1;
+                        start = end + 1;
                     }
-                    
                     buffer.buffer[buffer.position++] = 0;
-
+                    
                     uint16_t qt = question::to_num(q.qtype.value_or(question::QueryType::UNKNOWN));
                     buffer.buffer[buffer.position++] = (qt >> 8) & 0xFF;
                     buffer.buffer[buffer.position++] = qt & 0xFF;
