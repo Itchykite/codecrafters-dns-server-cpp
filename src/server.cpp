@@ -9,6 +9,7 @@
 #include <optional>
 #include <array>
 #include <variant>
+#include <ranges>
 
 namespace dns
 {
@@ -164,12 +165,69 @@ namespace dns
 
                     pos += static_cast<size_t>(len);
                 }
+
             }
-            
+
+
             if (!jumped)
             {
                 seek(pos);
             }
+        }
+
+        void write(uint8_t val)
+        {
+            if (position >= sizeof(buffer)) 
+            {
+                throw std::runtime_error("End of buffer");
+            }
+
+            buffer[position] = val;
+            position += 1;
+        }
+
+        void write_u8(uint8_t val)
+        {
+            write(val);
+        }
+
+        void write_u16(uint16_t val)
+        {
+            write((val >> 8) & 0xFF);
+            write(val & 0xFF);
+        }
+
+        void write_u32(uint32_t val)
+        {
+            write((val >> 24) & 0xFF);
+            write((val >> 16) & 0xFF);
+            write((val >> 8) & 0xFF);
+            write(val & 0xFF);
+        }
+
+        void write_qname(const std::string& qname)
+        {
+            for (const auto& label : qname | std::views::split('.'))
+            {
+                auto len = std::ranges::distance(label);
+                
+                if (len == 0) 
+                {
+                    continue;
+                }
+
+                if (len > 0x3F) 
+                {
+                    throw std::runtime_error("Single label exceeds 63 characters");
+                }
+
+                write_u8(static_cast<uint8_t>(len));
+                for (char c : label) 
+                {
+                    write_u8(static_cast<uint8_t>(c));
+                }
+            }
+            write_u8(0);
         }
     };
 
@@ -269,42 +327,30 @@ namespace dns
 
             void write(BytePacketBuffer& buffer) const
             {
-                if (auto id_val = id.value_or(0); id_val <= 0xFFFF)
-                {
-                    buffer.buffer[buffer.position++] = (id_val >> 8) & 0xFF;
-                    buffer.buffer[buffer.position++] = id_val & 0xFF;
-                }
+                buffer.write_u16(id.value_or(0));
 
                 uint8_t flags_a = 0;
-                flags_a |= (response ? 1 : 0) << 7;
+                flags_a |= (recursion_desired ? 1 : 0) << 0;
                 flags_a |= (opcode & 0x0F) << 3;
                 flags_a |= (authoritative_answer ? 1 : 0) << 2;
                 flags_a |= (truncated_message ? 1 : 0) << 1;
-                flags_a |= (recursion_desired ? 1 : 0) << 0;
+                flags_a |= (response ? 1 : 0) << 7;
+
+                buffer.write_u8(flags_a);
 
                 uint8_t flags_b = 0;
                 flags_b |= (recursion_available ? 1 : 0) << 7;
                 flags_b |= (z ? 1 : 0) << 6;
                 flags_b |= (authed_data ? 1 : 0) << 5;
                 flags_b |= (checking_disabled ? 1 : 0) << 4;
-                uint8_t rescode_val = static_cast<uint8_t>(rescode);
-                flags_b |= (rescode_val & 0x0F);
+                flags_b |= static_cast<uint8_t>(rescode) & 0x0F;
 
-                uint16_t flags = (static_cast<uint16_t>(flags_a) << 8) | flags_b;
-                buffer.buffer[buffer.position++] = (flags >> 8) & 0xFF;
-                buffer.buffer[buffer.position++] = flags & 0xFF;
+                buffer.write_u8(flags_b);
 
-                auto write_u16 = [&](std::optional<uint16_t> val)
-                {
-                    uint16_t v = val.value_or(0);
-                    buffer.buffer[buffer.position++] = (v >> 8) & 0xFF;
-                    buffer.buffer[buffer.position++] = v & 0xFF;
-                };
-
-                write_u16(questions);
-                write_u16(answers);
-                write_u16(authoritative_entries);
-                write_u16(resource_entries);
+                buffer.write_u16(questions.value_or(0));
+                buffer.write_u16(answers.value_or(0));
+                buffer.write_u16(authoritative_entries.value_or(0));
+                buffer.write_u16(resource_entries.value_or(0));
             }
         };        
     } // namespace header
@@ -355,6 +401,15 @@ namespace dns
                 }
                 qtype = from_num(*qt_opt);
                 (void)buffer.read_u16();
+            }
+
+            void write(BytePacketBuffer& buffer) const  
+            {
+                buffer.write_qname(name);
+                
+                uint16_t qt = to_num(qtype.value_or(QueryType::UNKNOWN));
+                buffer.write_u16(qt);
+                buffer.write_u16(1);
             }
         };
     } // namespace question
@@ -447,6 +502,42 @@ namespace dns
                     return rec;
                 }
             }
+
+            size_t write(BytePacketBuffer& buffer) const 
+            {
+                size_t start_pos = buffer.pos();
+
+                std::visit([&buffer](const auto& rec) 
+                {
+                    buffer.write_qname(rec.domain);
+
+                    if constexpr (std::is_same_v<decltype(rec), const DnsRecordA&>) 
+                    {
+                        buffer.write_u16(question::to_num(question::QueryType::A));
+                        buffer.write_u16(1);
+                        buffer.write_u32(rec.ttl);
+                        buffer.write_u16(4);
+                        uint32_t raw_addr = (static_cast<uint32_t>(rec.addr[0]) << 24) |
+                                            (static_cast<uint32_t>(rec.addr[1]) << 16) |
+                                            (static_cast<uint32_t>(rec.addr[2]) << 8) |
+                                            static_cast<uint32_t>(rec.addr[3]);
+                        buffer.write_u32(raw_addr);
+                    } 
+                    else if constexpr (std::is_same_v<decltype(rec), const DnsRecordUnknown&>) 
+                    {
+                        buffer.write_u16(rec.qtype);
+                        buffer.write_u16(1);
+                        buffer.write_u32(rec.ttl);
+                        buffer.write_u16(rec.data_len);
+                        for (uint16_t i = 0; i < rec.data_len; i++) 
+                        {
+                            buffer.write_u8(0);
+                        }
+                    }
+                }, value);
+
+                return buffer.pos() - start_pos;
+            }   
         };
     } // namespace record 
 
@@ -508,39 +599,33 @@ namespace dns
                 return result;
             }
 
-            void write(BytePacketBuffer& buffer) const 
+            void write(BytePacketBuffer& buffer)
             {
+                header.questions = static_cast<uint16_t>(questions.size());
+                header.answers = static_cast<uint16_t>(answers.size());
+                header.authoritative_entries = static_cast<uint16_t>(authorities.size());
+                header.resource_entries = static_cast<uint16_t>(resources.size());
+
                 header.write(buffer);
 
-                for (const auto& q : questions)
+                for (const auto& q : questions) 
                 {
-                    size_t start = 0;
-                    while (start < q.name.length()) 
-                    {
-                        size_t end = q.name.find('.', start);
-                        if (end == std::string::npos) 
-                        {
-                            end = q.name.length();
-                        }
-                        size_t len = end - start;
-                        if (len > 0) 
-                        {
-                            buffer.buffer[buffer.position++] = len;
-                            for (size_t i = 0; i < len; ++i) 
-                            {
-                                buffer.buffer[buffer.position++] = q.name[start + i];
-                            }
-                        }
-                        start = end + 1;
-                    }
-                    buffer.buffer[buffer.position++] = 0;
-                    
-                    uint16_t qt = question::to_num(q.qtype.value_or(question::QueryType::UNKNOWN));
-                    buffer.buffer[buffer.position++] = (qt >> 8) & 0xFF;
-                    buffer.buffer[buffer.position++] = qt & 0xFF;
+                    q.write(buffer);
+                }
+            
+                for (const auto& rec : answers) 
+                {
+                    rec.write(buffer);
+                }
 
-                    buffer.buffer[buffer.position++] = 0;
-                    buffer.buffer[buffer.position++] = 1;
+                for (const auto& rec : authorities) 
+                {
+                    rec.write(buffer);
+                }
+
+                for (const auto& rec : resources) 
+                {
+                    rec.write(buffer);
                 }
             }
         };
@@ -620,6 +705,23 @@ int main()
             response.header.resource_entries = 0;
             response.questions = query.questions;
             response.header.questions = query.header.questions;
+
+            for (const auto& question : query.questions)
+            {
+                if (question.qtype == dns::question::QueryType::A && question.name == "codecrafters.io")
+                {
+                    dns::record::DnsRecord answer;
+                    answer.value = dns::record::DnsRecordA{
+                        .domain = question.name,
+                        .addr = {93, 184, 216, 34},
+                        .ttl = 3600
+                    };
+                    response.answers.push_back(answer);
+                    response.header.answers = static_cast<uint16_t>(response.answers.size());
+                }
+            }
+
+            response.header.rescode = response.answers.empty() ? dns::header::ResultCode::NXDOMAIN : dns::header::ResultCode::NOERROR;
 
             dns::BytePacketBuffer outBuffer;
             response.write(outBuffer);
