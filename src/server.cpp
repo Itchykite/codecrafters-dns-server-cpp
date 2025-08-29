@@ -2,6 +2,7 @@
 #include <cstring>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <vector>
 #include <string>
@@ -10,6 +11,7 @@
 #include <array>
 #include <variant>
 #include <ranges>
+#include <algorithm>
 
 namespace dns
 {
@@ -760,11 +762,71 @@ namespace dns
                     rec.write(buffer);
                 }
             }
+
+            
         };
     } // namespace packet
 } // namespace dns
 
-int main() 
+dns::packet::DnsPacket forward_query(const std::string& resolver_address, dns::packet::DnsPacket& query_packet)
+{
+    int forward_socket = socket(AF_INET, SOCK_DGRAM, 0);
+    if (forward_socket < 0) 
+    {
+        throw std::runtime_error("Failed to create socket for forwarding");
+    }
+
+    size_t colon_pos = resolver_address.find(':');
+    if (colon_pos == std::string::npos) 
+    {
+        close(forward_socket);
+        throw std::runtime_error("Invalid resolver address format");
+    }
+
+    std::string resolver_ip = resolver_address.substr(0, colon_pos);
+    int resolver_port = std::stoi(resolver_address.substr(colon_pos + 1));
+
+    sockaddr_in resolver_addr = {};
+    resolver_addr.sin_family = AF_INET;
+    resolver_addr.sin_port = htons(resolver_port);
+    if (inet_pton(AF_INET, resolver_ip.c_str(), &resolver_addr.sin_addr) <= 0) 
+    {
+        close(forward_socket);
+        throw std::runtime_error("Invalid resolver IP address");
+    }
+
+    dns::BytePacketBuffer send_buffer;
+    query_packet.write(send_buffer);
+
+    if (sendto(forward_socket, send_buffer.buffer, send_buffer.position, 0, reinterpret_cast<struct sockaddr*>(&resolver_addr), sizeof(resolver_addr)) < 0) 
+    {
+        close(forward_socket);
+        throw std::runtime_error("Failed to send query to resolver");
+    }
+
+    char recv_buffer_char[512];
+    int bytes_received = recvfrom(forward_socket, recv_buffer_char, sizeof(recv_buffer_char), 0, nullptr, nullptr);
+    if (bytes_received < 0) 
+    {
+        close(forward_socket);
+        throw std::runtime_error("Failed to receive response from resolver");
+    }
+
+    close(forward_socket);
+
+    dns::BytePacketBuffer recv_buffer;
+    memcpy(recv_buffer.buffer, recv_buffer_char, bytes_received);
+
+    auto response_packet_opt = dns::packet::DnsPacket::from_buffer(recv_buffer);
+    if (!response_packet_opt) 
+    {
+        throw std::runtime_error("Failed to parse response from resolver");
+    }
+
+    return *response_packet_opt;
+}
+
+int main(int argc, char* argv[]) 
 {
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
@@ -772,6 +834,12 @@ int main()
     setbuf(stdout, NULL);
 
     std::cout << "Logs from your program will appear here!" << std::endl;
+
+    std::string resolver_address_str;
+    if (argc > 2 && std::string(argv[1]) == "--resolver") 
+    {
+        resolver_address_str = argv[2];
+    } 
 
     int udpSocket;
     struct sockaddr_in clientAddress;
@@ -827,28 +895,55 @@ int main()
                 continue;
             }
 
-            dns::packet::DnsPacket query = *dnsPacketOpt;
+            dns::packet::DnsPacket query_packet = *dnsPacketOpt;
 
             dns::packet::DnsPacket response;
-            response.header = query.header;
+            response.header = query_packet.header;
             response.header.response = true;
 
-            if (query.header.opcode != 0)
+            if (query_packet.header.opcode != 0)
             {
                 response.header.rescode = dns::header::ResultCode::NOTIMP;
             }
             else 
             {
-                response.questions = query.questions;
-                for (const auto& question : query.questions)
+                response.questions = query_packet.questions;
+
+                if (!resolver_address_str.empty())
                 {
-                    if (question.qtype == dns::question::QueryType::A)
+                    try 
+                    {
+                        for (const auto& question : query_packet.questions)
+                        {
+                            dns::packet::DnsPacket single_query_packet;
+                            single_query_packet.header.id.value_or(0);
+                            single_query_packet.header.recursion_desired = true;
+                            single_query_packet.questions.push_back(question);
+
+                            dns::packet::DnsPacket resolver_response = forward_query(resolver_address_str, single_query_packet);
+                            
+                            for (const auto& ans : resolver_response.answers)
+                            {
+                                response.answers.push_back(ans);
+                            }
+                        }
+                        response.header.rescode = dns::header::ResultCode::NOERROR;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        std::cerr << "Error forwarding query: " << e.what() << std::endl;
+                        response.header.rescode = dns::header::ResultCode::SERVFAIL;
+                    }
+                }
+                else 
+                {
+                    for (const auto& question : query_packet.questions)
                     {
                         dns::record::DnsRecord rec;
-                        rec.value = dns::record::DnsRecordA 
+                        rec.value = dns::record::DnsRecordA
                         {
                             .domain = question.name,
-                            .addr = {8, 8, 8, 8},
+                            .addr = {127, 0, 0, 1}, 
                             .ttl = 3600
                         };
                         response.answers.push_back(rec);
