@@ -3,6 +3,551 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <vector>
+#include <string>
+#include <stdexcept>
+#include <optional>
+#include <array>
+#include <variant>
+
+namespace dns
+{
+    struct BytePacketBuffer 
+    {
+        uint8_t buffer[512];
+        size_t position = 0; 
+
+        // Constructor to initialize buffer and position
+        BytePacketBuffer() 
+        {
+            memset(buffer, 0, sizeof(buffer));
+        }
+        
+        // Get the current position in the buffer
+        uint16_t pos() const 
+        {
+            return position;
+        }
+
+        // Move the position forward by a specified number of steps
+        void step(uint16_t steps) 
+        {
+            position += steps;
+        }
+
+        // Set the position to a specific value
+        void seek(uint16_t pos) 
+        {
+            position = pos;
+        }
+
+        // Check if the end of the buffer has been reached
+        std::optional<uint8_t>read()
+        {
+            if (position >= sizeof(buffer)) 
+            {
+                throw std::runtime_error("End of buffer");
+            }
+
+            return buffer[position++];
+        }
+
+        // Get a byte at a specific position without changing the current position
+        std::optional<uint8_t> get(uint16_t pos) const 
+        {
+            if (pos >= sizeof(buffer)) 
+            {
+                throw std::runtime_error("End of buffer");
+            }
+
+            return buffer[pos];
+        }
+
+        // Get a range of bytes from the buffer into a destination array
+        std::optional<uint8_t> get_range(uint16_t start, uint16_t len, uint8_t* dest) const 
+        {
+            if (start + len > sizeof(buffer)) 
+            {
+                throw std::runtime_error("End of buffer");
+            }
+
+            memcpy(dest, buffer + start, len);
+            return len;
+        }
+
+        // Read a 16-bit unsigned integer from the buffer
+        std::optional<uint16_t> read_u16()
+        {
+            auto b1 = read();
+            auto b2 = read();
+            if (!b1 || !b2) return std::nullopt;
+            return (static_cast<uint16_t>(*b1) << 8) | static_cast<uint16_t>(*b2);
+        }
+
+        // Read a 32-bit unsigned integer from the buffer
+        std::optional<uint32_t> read_u32()
+        {
+            auto b1 = read();
+            auto b2 = read();
+            auto b3 = read();
+            auto b4 = read();
+            if (!b1 || !b2 || !b3 || !b4) return std::nullopt;
+            return (static_cast<uint32_t>(*b1) << 24) | (static_cast<uint32_t>(*b2) << 16) |
+                   (static_cast<uint32_t>(*b3) << 8) | static_cast<uint32_t>(*b4);
+        }
+
+        // Read a domain name (QName) from the buffer
+        void read_qname(std::string& out)
+        {
+            uint16_t pos = position;
+            bool jumped = false;
+            const int max_jumps = 5;
+            int jumps = 0;
+
+            char dalimeter;    
+            while (true)
+            {
+                if (jumps > max_jumps)
+                {
+                    throw std::runtime_error("Limit of 5 jumps exceeded");
+                }
+
+                auto len_opt = get(pos);
+                if (!len_opt) 
+                {
+                    throw std::runtime_error("End of buffer");
+                }
+                uint8_t len = *len_opt;
+
+                if ((len & 0xC0) == 0xC0)
+                {
+                    if (!jumped)
+                    {
+                        seek(pos + 2);
+                    }
+
+                    auto b2_opt = get(pos + 1);
+                    if (!b2_opt) 
+                    {
+                        throw std::runtime_error("End of buffer");
+                    }
+                    uint8_t b2 = *b2_opt;
+                    uint16_t offset = (static_cast<uint16_t>(len) ^ 0xC0) << 8 | b2;
+                    pos = (static_cast<size_t>(offset));
+
+                    jumped = true;
+                    jumps += 1;
+
+                    continue;
+                }
+                else 
+                {
+                    pos += 1; 
+
+                    if (len == 0) 
+                    {
+                        break;
+                    }
+
+                    if (!out.empty()) 
+                    {
+                        out.push_back(dalimeter);
+                    }
+
+                    std::vector<uint8_t> str_buffer = {};
+                    std::string tmp(str_buffer.begin(), str_buffer.end());
+
+                    for (char& c : tmp)
+                    {
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    }
+                    out += tmp;
+
+                    dalimeter = '.';
+
+                    pos += static_cast<size_t>(len);
+                }
+            }
+            
+            if (!jumped)
+            {
+                seek(pos);
+            }
+        }
+    };
+
+    namespace header 
+    { 
+        // DNS Result Codes
+        enum class ResultCode
+        {
+            NOERROR = 0,
+            FORMERR = 1,
+            SERVFAIL = 2,
+            NXDOMAIN = 3,
+            NOTIMP = 4,
+            REFUSED = 5 
+        };
+
+        // Convert numeric code to ResultCode enum
+        std::optional<ResultCode> from_num(uint8_t num)
+        {
+            switch (num)
+            {
+                case 0: return ResultCode::NOERROR;
+                case 1: return ResultCode::FORMERR;
+                case 2: return ResultCode::SERVFAIL;
+                case 3: return ResultCode::NXDOMAIN;
+                case 4: return ResultCode::NOTIMP;
+                case 5: return ResultCode::REFUSED;
+                default: return std::nullopt;
+            }
+        }
+
+        struct DnsHeader
+        {
+            std::optional<uint16_t> id;
+            
+            bool recursion_desired;
+            bool truncated_message;
+            bool authoritative_answer;
+            uint8_t opcode;
+            bool response;
+
+            ResultCode rescode;
+            bool checking_disabled;
+            bool authed_data;
+            bool z;
+            bool recursion_available;
+
+            std::optional<uint16_t> questions;
+            std::optional<uint16_t> answers;
+            std::optional<uint16_t> authoritative_entries;
+            std::optional<uint16_t> resource_entries;
+
+            ////////////////////////////////////
+    
+            DnsHeader() : id(0), recursion_desired(false), truncated_message(false),
+                          authoritative_answer(false), opcode(0), response(false),
+                          rescode(ResultCode::NOERROR), checking_disabled(false),
+                          authed_data(false), z(false), recursion_available(false),
+                          questions(0), answers(0), authoritative_entries(0),
+                          resource_entries(0) {}
+
+            void read(BytePacketBuffer& buffer)
+            {
+                id = buffer.read_u16();
+            
+                auto flags_opt = buffer.read_u16();
+                if (!flags_opt) 
+                {
+                    throw std::runtime_error("End of buffer");
+                }
+                uint16_t flags = *flags_opt;
+                uint8_t a = static_cast<uint8_t>(flags >> 8);
+                uint8_t b = static_cast<uint8_t>(flags & 0xFF);
+
+                recursion_desired = (a & (1 << 0)) > 0;
+                truncated_message = (a & (1 << 1)) > 0;
+                authoritative_answer = (a & (1 << 2)) > 0;
+                opcode = (a >> 3) & 0x0F;
+                response = (a & (1 << 7)) > 0;
+
+                auto rescode_opt = from_num(static_cast<uint8_t>(b & 0x0F)); 
+                if (!rescode_opt) 
+                {
+                    throw std::runtime_error("Invalid response code");
+                }
+                rescode = *rescode_opt;
+                checking_disabled = (b & (1 << 4)) > 0;
+                authed_data = (b & (1 << 5)) > 0;
+                z = (b & (1 << 6)) > 0;
+                recursion_available = (b & (1 << 7)) > 0;
+
+                questions = buffer.read_u16();
+                answers = buffer.read_u16();
+                authoritative_entries = buffer.read_u16();
+                resource_entries = buffer.read_u16();
+            }
+
+            void write(BytePacketBuffer& buffer) const
+            {
+                if (auto id_val = id.value_or(0); id_val <= 0xFFFF)
+                {
+                    buffer.buffer[buffer.position++] = (id_val >> 8) & 0xFF;
+                    buffer.buffer[buffer.position++] = id_val & 0xFF;
+                }
+
+                uint8_t flags_a = 0;
+                flags_a |= (response ? 1 : 0) << 7;
+                flags_a |= (opcode & 0x0F) << 3;
+                flags_a |= (authoritative_answer ? 1 : 0) << 2;
+                flags_a |= (truncated_message ? 1 : 0) << 1;
+                flags_a |= (recursion_desired ? 1 : 0) << 0;
+
+                uint8_t flags_b = 0;
+                flags_b |= (recursion_available ? 1 : 0) << 7;
+                flags_b |= (z ? 1 : 0) << 6;
+                flags_b |= (authed_data ? 1 : 0) << 5;
+                flags_b |= (checking_disabled ? 1 : 0) << 4;
+                uint8_t rescode_val = static_cast<uint8_t>(rescode);
+                flags_b |= (rescode_val & 0x0F);
+
+                uint16_t flags = (static_cast<uint16_t>(flags_a) << 8) | flags_b;
+                buffer.buffer[buffer.position++] = (flags >> 8) & 0xFF;
+                buffer.buffer[buffer.position++] = flags & 0xFF;
+
+                auto write_u16 = [&](std::optional<uint16_t> val)
+                {
+                    uint16_t v = val.value_or(0);
+                    buffer.buffer[buffer.position++] = (v >> 8) & 0xFF;
+                    buffer.buffer[buffer.position++] = v & 0xFF;
+                };
+
+                write_u16(questions);
+                write_u16(answers);
+                write_u16(authoritative_entries);
+                write_u16(resource_entries);
+            }
+        };        
+    } // namespace header
+
+    namespace question 
+    {
+        // DNS Query Types
+        enum class QueryType
+        {
+            A = 1, 
+            UNKNOWN = 0xFF
+        };
+
+        // Convert QueryType enum to numeric code
+        uint16_t to_num(QueryType qt)
+        {
+            switch (qt)
+            {
+                case QueryType::A: return 1;
+                default: return 0xFF;
+            }
+        }
+
+        // Convert numeric code to QueryType enum
+        QueryType from_num(uint16_t num)
+        {
+            switch (num)
+            {
+                case 1: return QueryType::A;
+                default: return QueryType::UNKNOWN;
+            }
+        }
+
+        struct DnsQuestion 
+        {
+            std::string name;
+            std::optional<QueryType> qtype;
+
+            DnsQuestion(std::string name, QueryType qtype) : name(name), qtype(qtype) {}      
+
+            void read(BytePacketBuffer& buffer) 
+            {
+                buffer.read_qname(name);
+                auto qt_opt = buffer.read_u16();
+                if (!qt_opt) 
+                {
+                    throw std::runtime_error("End of buffer");
+                }
+                qtype = from_num(*qt_opt);
+                (void)buffer.read_u16();
+            }
+        };
+    } // namespace question
+    
+    namespace record 
+    {
+        struct DnsRecordUnknown
+        {
+            std::string domain;
+            uint16_t qtype;
+            uint16_t data_len;
+            uint32_t ttl;
+        };
+
+        struct DnsRecordA 
+        {
+            std::string domain;
+            std::array<uint8_t, 4> addr;
+            uint32_t ttl;
+        };
+            
+        using DnsRecordVariant = std::variant<DnsRecordUnknown, DnsRecordA>;
+
+        struct DnsRecord
+        {
+            DnsRecordVariant value;
+            
+            static std::optional<DnsRecord> read(BytePacketBuffer& buffer)
+            {
+                std::string domain;
+                buffer.read_qname(domain); 
+
+                auto qtype_num_out = buffer.read_u16();
+                if (!qtype_num_out) 
+                {
+                    throw std::runtime_error("End of buffer");
+                }
+                uint16_t qtype_num = *qtype_num_out;
+
+                auto qtype_out = buffer.read_u16();
+                if (!qtype_out) 
+                {
+                    throw std::runtime_error("End of buffer");
+                }
+                uint16_t qtype = *qtype_out;
+
+                (void)buffer.read_u16();
+
+                auto ttl_out = buffer.read_u32();
+                if (!ttl_out) 
+                {
+                    throw std::runtime_error("End of buffer");
+                }
+                uint32_t ttl = *ttl_out;
+
+                auto data_len_out = buffer.read_u16();
+                if (!data_len_out) 
+                {
+                    throw std::runtime_error("End of buffer");
+                }
+                uint16_t data_len = *data_len_out;
+
+                if (qtype == question::to_num(question::QueryType::A))
+                {
+                    auto raw_addr_opt = buffer.read_u32();
+                    if (!raw_addr_opt) 
+                    {
+                        throw std::runtime_error("End of buffer");
+                    }
+                    uint32_t raw_addr = *raw_addr_opt;
+
+                    std::array<uint8_t, 4> addr = 
+                    {
+                        static_cast<uint8_t>((raw_addr >> 24) & 0xFF),
+                        static_cast<uint8_t>((raw_addr >> 16) & 0xFF),
+                        static_cast<uint8_t>((raw_addr >> 8) & 0xFF),
+                        static_cast<uint8_t>(raw_addr & 0xFF)
+                    };
+
+                    DnsRecord rec;
+                    rec.value = DnsRecordA{domain, addr, ttl};
+                    return rec;
+                }
+                else 
+                {
+                    buffer.step(data_len);
+                    
+                    DnsRecord rec;
+                    rec.value = DnsRecordUnknown{domain, qtype, data_len, ttl};
+                    return rec;
+                }
+            }
+        };
+    } // namespace record 
+
+    namespace packet 
+    {
+        struct DnsPacket 
+        {
+            header::DnsHeader header;
+            std::vector<question::DnsQuestion> questions;
+            std::vector<record::DnsRecord> answers;
+            std::vector<record::DnsRecord> authorities;
+            std::vector<record::DnsRecord> resources;
+
+            DnsPacket() : header(), questions(), answers(), authorities(), resources() {}
+
+            static std::optional<DnsPacket> from_buffer(BytePacketBuffer& buffer)
+            {   
+                DnsPacket result;
+
+                result.header.read(buffer);
+
+                for (size_t i = 0; i < result.header.questions.value_or(0); i++)
+                {
+                    question::DnsQuestion q("", question::QueryType::UNKNOWN);
+                    q.read(buffer);
+                    result.questions.push_back(q);
+                }
+
+                for (size_t i = 0; i < result.header.answers.value_or(0); i++)
+                {
+                    auto rec_opt = record::DnsRecord::read(buffer);
+                    if (!rec_opt) 
+                    {
+                        throw std::runtime_error("Failed to read DNS record");
+                    }
+                    result.answers.push_back(*rec_opt);
+                }
+
+                for (size_t i = 0; i < result.header.authoritative_entries.value_or(0); i++)
+                {
+                    auto rec_opt = record::DnsRecord::read(buffer);
+                    if (!rec_opt) 
+                    {
+                        throw std::runtime_error("Failed to read DNS record");
+                    }
+                    result.authorities.push_back(*rec_opt);
+                }
+
+                for (size_t i = 0; i < result.header.resource_entries.value_or(0); i++)
+                {
+                    auto rec_opt = record::DnsRecord::read(buffer);
+                    if (!rec_opt) 
+                    {
+                        throw std::runtime_error("Failed to read DNS record");
+                    }
+                    result.resources.push_back(*rec_opt);
+                }
+
+                return result;
+            }
+
+            void write(BytePacketBuffer& buffer) const 
+            {
+                header.write(buffer);
+
+                for (const auto& q : questions)
+                {
+                    size_t start = 0;
+                    while (start < q.name.size())
+                    {
+                        size_t next_dot = q.name.find('.', start);
+                        if (next_dot == std::string::npos)
+                        {
+                            next_dot = q.name.size();
+                        }
+                        uint8_t len = next_dot - start;
+                        buffer.buffer[buffer.position++] = len;
+                        
+                        for (size_t i = start; i < next_dot; i++)
+                        {
+                            buffer.buffer[buffer.position++] = q.name[i];
+                        }
+                        start = next_dot + 1;
+                    }
+                    
+                    buffer.buffer[buffer.position++] = 0;
+
+                    uint16_t qt = question::to_num(q.qtype.value_or(question::QueryType::UNKNOWN));
+                    buffer.buffer[buffer.position++] = (qt >> 8) & 0xFF;
+                    buffer.buffer[buffer.position++] = qt & 0xFF;
+
+                    buffer.buffer[buffer.position++] = 0;
+                    buffer.buffer[buffer.position++] = 1;
+                }
+            }
+        };
+    } // namespace packet
+} // namespace dns
 
 int main() 
 {
@@ -48,20 +593,45 @@ int main()
     while (true) 
     {
         bytesRead = recvfrom(udpSocket, buffer, sizeof(buffer), 0, reinterpret_cast<struct sockaddr*>(&clientAddress), &clientAddrLen);
-        if (bytesRead == -1) 
+        if (bytesRead < 0) 
         {
             perror("Error receiving data");
-            break;
+            continue; 
         }
 
-        buffer[bytesRead] = '\0';
-        std::cout << "Received " << bytesRead << " bytes: " << buffer << std::endl;
-
-        char response[1] = { '\0' };
-
-        if (sendto(udpSocket, response, sizeof(response), 0, reinterpret_cast<struct sockaddr*>(&clientAddress), sizeof(clientAddress)) == -1) 
+        try 
         {
-            perror("Failed to send response");
+            dns::BytePacketBuffer packetBuffer;
+            memcpy(packetBuffer.buffer, buffer, bytesRead);
+            packetBuffer.position = 0;
+
+            auto dnsPacketOpt = dns::packet::DnsPacket::from_buffer(packetBuffer);
+            if (!dnsPacketOpt) 
+            {
+                std::cerr << "Failed to parse DNS packet" << std::endl;
+                continue;
+            }
+
+            dns::packet::DnsPacket query = *dnsPacketOpt;
+
+            dns::packet::DnsPacket response;
+            response.header = query.header;
+            response.header.response = true;
+            response.header.answers = 0;
+            response.header.authoritative_entries = 0;
+            response.header.resource_entries = 0;
+            response.questions = query.questions;
+            response.header.questions = query.header.questions;
+
+            dns::BytePacketBuffer outBuffer;
+            response.write(outBuffer);
+
+            sendto(udpSocket, outBuffer.buffer, outBuffer.position, 0, reinterpret_cast<struct sockaddr*>(&clientAddress), clientAddrLen);
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Exception: " << e.what() << std::endl;
+            continue; 
         }
     }
 
